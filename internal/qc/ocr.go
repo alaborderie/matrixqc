@@ -208,6 +208,23 @@ func (r *Tesseract) Recognize(ctx context.Context, f Frame) ([]Box, error) {
 	return ParseTSV(data)
 }
 
+// pythonCommand resolves the optional operator-configured interpreter with a
+// static default and keeps context cancellation from exec.CommandContext.
+func pythonCommand(ctx context.Context, python string, args ...string) (*exec.Cmd, error) {
+	cmd := exec.CommandContext(ctx, "python3", args...)
+	if python == "" || python == "python3" {
+		return cmd, nil
+	}
+	path, err := exec.LookPath(python)
+	if err != nil {
+		return nil, fmt.Errorf("resolve python %q: %w", python, err)
+	}
+	cmd.Path = path
+	cmd.Args[0] = path
+	cmd.Err = nil
+	return cmd, nil
+}
+
 func OpenRecognizer(ctx context.Context, engine string) (Recognizer, EngineMetadata, func(), error) {
 	closeFn := func() {}
 	switch engine {
@@ -235,16 +252,21 @@ func OpenRecognizer(ctx context.Context, engine string) (Recognizer, EngineMetad
 			script = "ocr/ocrd.py"
 		}
 		python := os.Getenv("MATRIXQC_PYTHON")
-		if python == "" {
-			python = "python3"
+		cmd, err := pythonCommand(ctx, python, "-u", script)
+		if err != nil {
+			return nil, EngineMetadata{}, closeFn, err
 		}
-		cmd := exec.CommandContext(ctx, python, "-u", script)
 		r, err := StartSidecar(ctx, cmd)
 		if err != nil {
 			return nil, EngineMetadata{}, closeFn, err
 		}
 		// Metadata is read without importing/downloading any model, before streaming.
-		data, err := exec.CommandContext(ctx, python, script, "--metadata").Output()
+		metaCmd, err := pythonCommand(ctx, python, script, "--metadata")
+		if err != nil {
+			r.Close()
+			return nil, EngineMetadata{}, closeFn, err
+		}
+		data, err := metaCmd.Output()
 		if err != nil {
 			r.Close()
 			return nil, EngineMetadata{}, closeFn, fmt.Errorf("rapidocr metadata: %w", err)
